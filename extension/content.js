@@ -10,99 +10,75 @@ let isDragging = false;
 let isResizing = false;
 const transcriptCache = {};
 
-async function fetchTranscriptFromYouTube(videoId) {
-  if (transcriptCache[videoId]) return transcriptCache[videoId];
+function parseTranscriptBody(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
 
-  // Fetch the watch page from the user's own browser/IP (avoids cloud IP blocks)
-  const pageRes = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
-    credentials: "include",
-  });
-  const html = await pageRes.text();
-
-  const marker = '"captionTracks":';
-  const startIdx = html.indexOf(marker);
-  if (startIdx === -1) {
-    throw new Error("No captions available for this video.");
-  }
-
-  // Extract the JSON array after "captionTracks":
-  const arrStart = html.indexOf("[", startIdx + marker.length);
-  if (arrStart === -1) {
-    throw new Error("Could not parse video caption tracks.");
-  }
-
-  let depth = 0;
-  let arrEnd = -1;
-  let inString = false;
-  let escaped = false;
-  for (let i = arrStart; i < html.length; i++) {
-    const ch = html[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && inString) {
-      escaped = true;
-      continue;
-    }
-    if (ch === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (!inString) {
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) {
-          arrEnd = i + 1;
-          break;
-        }
-      }
-    }
-  }
-
-  if (arrEnd === -1) {
-    throw new Error("Incomplete caption track metadata.");
-  }
-
-  const tracks = JSON.parse(html.slice(arrStart, arrEnd));
-  if (!Array.isArray(tracks) || tracks.length === 0) {
-    throw new Error("No caption tracks found for this video.");
-  }
-
-  // Prefer manual English, then auto English, then first available track
-  const track =
-    tracks.find((t) => t.languageCode === "en" && t.kind !== "asr") ||
-    tracks.find((t) => t.languageCode === "en") ||
-    tracks.find((t) => (t.languageCode || "").startsWith("en")) ||
-    tracks[0];
-
-  if (!track?.baseUrl) {
-    throw new Error("Caption URL missing for this video.");
-  }
-
-  const capUrl = track.baseUrl.includes("fmt=")
-    ? track.baseUrl
-    : `${track.baseUrl}&fmt=json3`;
-  const capRes = await fetch(capUrl, { credentials: "include" });
-  const raw = await capRes.text();
-
-  let transcript = "";
-  if (raw.trim().startsWith("{")) {
-    const data = JSON.parse(raw);
-    transcript = (data.events || [])
+  if (trimmed.startsWith("{")) {
+    const data = JSON.parse(trimmed);
+    return (data.events || [])
       .map((ev) => (ev.segs || []).map((s) => s.utf8 || "").join(""))
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
-  } else {
-    const doc = new DOMParser().parseFromString(raw, "text/xml");
-    transcript = Array.from(doc.querySelectorAll("text"))
-      .map((n) => n.textContent || "")
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim();
   }
+
+  const doc = new DOMParser().parseFromString(trimmed, "text/xml");
+  // Format 3 uses <p>; classic timedtext uses <text>
+  let nodes = Array.from(doc.querySelectorAll("body p"));
+  if (nodes.length === 0) {
+    nodes = Array.from(doc.querySelectorAll("text"));
+  }
+  return nodes
+    .map((n) => n.textContent || "")
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function pickBestTrack(tracks) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return null;
+  return (
+    tracks.find((t) => t.languageCode === "en" && t.kind !== "asr") ||
+    tracks.find((t) => t.languageCode === "en") ||
+    tracks.find((t) => (t.languageCode || "").startsWith("en")) ||
+    tracks[0]
+  );
+}
+
+async function fetchTranscriptFromYouTube(videoId) {
+  if (transcriptCache[videoId]) return transcriptCache[videoId];
+
+  // Use YouTube's ANDROID Innertube player endpoint from the user's own browser/IP.
+  // (Avoids both cloud IP blocks on Render AND the empty WEB baseUrl caused by exp=xpe.)
+  let tracks = [];
+  const innertubeRes = await fetch("https://www.youtube.com/youtubei/v1/player", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      videoId,
+      context: {
+        client: {
+          clientName: "ANDROID",
+          clientVersion: "20.10.38",
+        },
+      },
+    }),
+  });
+
+  if (innertubeRes.ok) {
+    const playerData = await innertubeRes.json();
+    tracks = playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+  }
+
+  const track = pickBestTrack(tracks);
+  if (!track?.baseUrl) {
+    throw new Error("No captions available for this video.");
+  }
+
+  const capRes = await fetch(track.baseUrl);
+  const raw = await capRes.text();
+  const transcript = parseTranscriptBody(raw);
 
   if (!transcript) {
     throw new Error("Video transcript was empty.");
