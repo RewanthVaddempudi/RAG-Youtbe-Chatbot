@@ -6,7 +6,7 @@
   "permissions": ["storage"],
   "host_permissions": [
     "https://www.youtube.com/*",
-    "http://127.0.0.1:8000/*"
+    "https://rag-youtbe-chatbot.onrender.com/*"
   ],
   "action": {
     "default_title": "YouTube RAG Assistant",

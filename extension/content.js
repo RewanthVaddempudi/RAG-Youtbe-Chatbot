@@ -1,4 +1,4 @@
-const BACKEND_URL = "http://127.0.0.1:8000";
+const BACKEND_URL = "https://rag-youtbe-chatbot.onrender.com";
 const STORAGE_KEY = "yt_rag_panel_prefs";
 
 let hostEl = null;
@@ -8,6 +8,109 @@ let uiReady = false;
 let isBusy = false;
 let isDragging = false;
 let isResizing = false;
+const transcriptCache = {};
+
+async function fetchTranscriptFromYouTube(videoId) {
+  if (transcriptCache[videoId]) return transcriptCache[videoId];
+
+  // Fetch the watch page from the user's own browser/IP (avoids cloud IP blocks)
+  const pageRes = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+    credentials: "include",
+  });
+  const html = await pageRes.text();
+
+  const marker = '"captionTracks":';
+  const startIdx = html.indexOf(marker);
+  if (startIdx === -1) {
+    throw new Error("No captions available for this video.");
+  }
+
+  // Extract the JSON array after "captionTracks":
+  const arrStart = html.indexOf("[", startIdx + marker.length);
+  if (arrStart === -1) {
+    throw new Error("Could not parse video caption tracks.");
+  }
+
+  let depth = 0;
+  let arrEnd = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = arrStart; i < html.length; i++) {
+    const ch = html[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) {
+          arrEnd = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  if (arrEnd === -1) {
+    throw new Error("Incomplete caption track metadata.");
+  }
+
+  const tracks = JSON.parse(html.slice(arrStart, arrEnd));
+  if (!Array.isArray(tracks) || tracks.length === 0) {
+    throw new Error("No caption tracks found for this video.");
+  }
+
+  // Prefer manual English, then auto English, then first available track
+  const track =
+    tracks.find((t) => t.languageCode === "en" && t.kind !== "asr") ||
+    tracks.find((t) => t.languageCode === "en") ||
+    tracks.find((t) => (t.languageCode || "").startsWith("en")) ||
+    tracks[0];
+
+  if (!track?.baseUrl) {
+    throw new Error("Caption URL missing for this video.");
+  }
+
+  const capUrl = track.baseUrl.includes("fmt=")
+    ? track.baseUrl
+    : `${track.baseUrl}&fmt=json3`;
+  const capRes = await fetch(capUrl, { credentials: "include" });
+  const raw = await capRes.text();
+
+  let transcript = "";
+  if (raw.trim().startsWith("{")) {
+    const data = JSON.parse(raw);
+    transcript = (data.events || [])
+      .map((ev) => (ev.segs || []).map((s) => s.utf8 || "").join(""))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  } else {
+    const doc = new DOMParser().parseFromString(raw, "text/xml");
+    transcript = Array.from(doc.querySelectorAll("text"))
+      .map((n) => n.textContent || "")
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  if (!transcript) {
+    throw new Error("Video transcript was empty.");
+  }
+
+  transcriptCache[videoId] = transcript;
+  return transcript;
+}
 
 // Register keyboard guard IMMEDIATELY at document_start (before YouTube's scripts)
 // so our capture-phase listener ALWAYS fires before YouTube's shortcut handlers.
@@ -410,15 +513,23 @@ async function handleAsk(question) {
   setBusy(true);
 
   try {
+    const transcript = await fetchTranscriptFromYouTube(currentVideoId);
     const res = await fetch(`${BACKEND_URL}/ask`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: window.location.href,
         question: question.trim(),
+        transcript,
       }),
     });
-    const data = await res.json();
+    const rawText = await res.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(rawText || `Server error (${res.status})`);
+    }
     if (!res.ok) {
       throw new Error(data.detail || `Server error (${res.status})`);
     }
@@ -428,7 +539,7 @@ async function handleAsk(question) {
   } catch (err) {
     loader.fail(
       err.message === "Failed to fetch"
-        ? "Cannot reach local backend. Start it with: python backend.py"
+        ? "Cannot reach backend server."
         : `Error: ${err.message}`
     );
     setStatusDot("offline");
@@ -445,12 +556,22 @@ async function handleSummarize() {
   setBusy(true);
 
   try {
+    const transcript = await fetchTranscriptFromYouTube(currentVideoId);
     const res = await fetch(`${BACKEND_URL}/summarize`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: window.location.href }),
+      body: JSON.stringify({
+        url: window.location.href,
+        transcript,
+      }),
     });
-    const data = await res.json();
+    const rawText = await res.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(rawText || `Server error (${res.status})`);
+    }
     if (!res.ok) {
       throw new Error(data.detail || `Server error (${res.status})`);
     }
@@ -461,7 +582,7 @@ async function handleSummarize() {
   } catch (err) {
     loader.fail(
       err.message === "Failed to fetch"
-        ? "Cannot reach local backend. Start it with: python backend.py"
+        ? "Cannot reach backend server."
         : `Error: ${err.message}`
     );
     setStatusDot("offline");
