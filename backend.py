@@ -195,11 +195,16 @@ def ask(req: AskRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    chunks, bm25 = get_index(video_id, req.transcript)
-    top_chunks = retrieve_top_chunks(chunks, bm25, question, k=6)
-    context = "\n\n".join(top_chunks)
-    answer = rag_chain.invoke({"context": context, "question": question})
-    return {"video_id": video_id, "answer": answer}
+    try:
+        chunks, bm25 = get_index(video_id, req.transcript)
+        top_chunks = retrieve_top_chunks(chunks, bm25, question, k=6)
+        context = "\n\n".join(top_chunks)
+        answer = rag_chain.invoke({"context": context, "question": question})
+        return {"video_id": video_id, "answer": answer}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
 
 
 @app.post("/summarize")
@@ -212,23 +217,28 @@ def summarize(req: SummarizeRequest):
     if video_id in _summary_cache:
         return {"video_id": video_id, "summary": _summary_cache[video_id], "cached": True}
 
-    transcript = get_transcript(video_id, req.transcript)
+    try:
+        transcript = get_transcript(video_id, req.transcript)
 
-    # Fast single-pass summary for shorter videos (<= ~35 min)
-    if len(transcript) <= 45000:
-        summary = single_summary_chain.invoke({"transcript": transcript})
-    else:
-        # Larger chunks + parallel map calls cut summarization time dramatically
-        section_splitter = RecursiveCharacterTextSplitter(chunk_size=24000, chunk_overlap=400)
-        sections = section_splitter.split_text(transcript)
-        section_summaries = map_chain.batch(
-            [{"section": sec} for sec in sections],
-            config={"max_concurrency": 4},
-        )
-        summary = reduce_chain.invoke({"summaries": "\n\n".join(section_summaries)})
+        # Fast single-pass summary for shorter videos (<= ~35 min)
+        if len(transcript) <= 45000:
+            summary = single_summary_chain.invoke({"transcript": transcript})
+        else:
+            # Larger chunks + parallel map calls cut summarization time dramatically
+            section_splitter = RecursiveCharacterTextSplitter(chunk_size=24000, chunk_overlap=400)
+            sections = section_splitter.split_text(transcript)
+            section_summaries = map_chain.batch(
+                [{"section": sec} for sec in sections],
+                config={"max_concurrency": 4},
+            )
+            summary = reduce_chain.invoke({"summaries": "\n\n".join(section_summaries)})
 
-    _summary_cache[video_id] = summary
-    return {"video_id": video_id, "summary": summary, "cached": False}
+        _summary_cache[video_id] = summary
+        return {"video_id": video_id, "summary": summary, "cached": False}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
 
 
 if __name__ == "__main__":
